@@ -105,6 +105,10 @@ jobs:
         shell: bash
         run: testament all
 
+      - name: Run NimScript test
+        shell: bash
+        run: nim e tests/test_nimscript.nims
+
       - name: Build docs
         if: github.ref == 'refs/heads/master'
         run: nimble docs
