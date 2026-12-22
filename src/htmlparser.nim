@@ -49,6 +49,7 @@
 ##   ```
 
 import std/[strutils, streams, parsexml, xmltree, unicode, strtabs]
+from std/lexbase import handleCR, handleLF, handleRefillChar, EndOfFile
 import ./htmlparser/entitylookup
 export entityToRune, entityToUtf8
 
@@ -229,6 +230,10 @@ const
   SingleTags* = {tagArea, tagBase, tagBasefont, tagBr, tagCol, tagCommand,
     tagEmbed, tagFrame, tagHr, tagImg, tagInput, tagIsindex, tagKeygen,
     tagLink, tagMeta, tagParam, tagSource, tagTrack, tagWbr}
+
+const
+  RawTextTags = {tagScript, tagStyle}
+    ## elements whose content is text up to their end tag
 
 static:
   doAssert tagToStr.len == ord(high(HtmlTag)),
@@ -481,6 +486,97 @@ proc childrenOf(x: var XmlParser, result: XmlNode,
     if errors.len == 0 or not errors[^1].endsWith(msg):
       adderr(errorMsg(x, msg))
 
+proc atTagName(x: XmlParser, pos: int, tag: string): bool =
+  ## Whether the tag name at `pos`, after the `<` or `</`, is `tag`. The name has
+  ## no character that refills the buffer, so all of it is in the buffer.
+  for i in 0 ..< tag.len:
+    if toLowerAscii(x.buf[pos+i]) != tag[i]: return false
+  result = x.buf[pos+tag.len] in {' ', '\t', '\c', '\L', '\f', '/', '>'}
+
+proc rawText(x: var XmlParser, tag: string, errors: var seq[string]): string =
+  ## Reads the content of an element of `RawTextTags` and its end tag. In the
+  ## content only the end tag is markup, so the XML parser cannot read it.
+  result = ""
+  var pos = x.bufpos
+  # A script may contain `<!-- <script> </script> -->`:
+  var inComment, inNestedScript = false
+  while true:
+    case x.buf[pos]
+    of EndOfFile:
+      x.bufpos = pos
+      adderr(errorMsg(x, "</" & tag & "> expected"))
+      return
+    of '\c':
+      pos = handleCR(x, pos)
+      result.add '\L'
+    of '\L':
+      pos = handleLF(x, pos)
+      result.add '\L'
+    of '/':
+      pos = handleRefillChar(x, pos)
+      result.add '/'
+    of '<':
+      inc pos
+      if x.buf[pos] == '/':
+        pos = handleRefillChar(x, pos)
+        if atTagName(x, pos, tag):
+          if not inNestedScript: break
+          inNestedScript = false
+        result.add "</"
+      else:
+        result.add '<'
+        if tag == "script":
+          if x.buf[pos] == '!' and x.buf[pos+1] == '-' and x.buf[pos+2] == '-':
+            inComment = true
+            result.add '!'
+            inc pos # not the dashes: `<!-->` is a whole comment
+          elif inComment and atTagName(x, pos, tag):
+            inNestedScript = true
+    of '-':
+      if x.buf[pos+1] == '-' and x.buf[pos+2] == '>':
+        inComment = false
+        inNestedScript = false
+      result.add '-'
+      inc pos
+    else:
+      result.add x.buf[pos]
+      inc pos
+  # skip the rest of the end tag:
+  inc pos, tag.len
+  while true:
+    case x.buf[pos]
+    of EndOfFile:
+      x.bufpos = pos
+      adderr(errorMsg(x, "'>' expected"))
+      return
+    of '>':
+      x.bufpos = pos + 1
+      return
+    of '\c': pos = handleCR(x, pos)
+    of '\L': pos = handleLF(x, pos)
+    of '/': pos = handleRefillChar(x, pos)
+    else: inc pos
+
+proc parsedRawText(x: var XmlParser, father: XmlNode,
+                   errors: var seq[string]): bool =
+  ## Goes on after the start tag of `father`. Returns true if `father` has raw
+  ## text, which is parsed then together with the end tag.
+  result = false
+  if father.htmlTag in RawTextTags:
+    # The XML parser may still have to report the end of `<script/>` or an
+    # error in the start tag. Hide the content from it to find out:
+    let c = x.buf[x.bufpos]
+    x.buf[x.bufpos] = EndOfFile
+    next(x)
+    x.buf[x.bufpos] = c
+    if x.kind == xmlEof:
+      let text = rawText(x, father.tag, errors)
+      if text.len > 0: father.add newText(text)
+      next(x)
+      result = true
+  else:
+    next(x)
+
 proc parse(x: var XmlParser, errors: var seq[string]; depth: int): XmlNode =
   result = nil
   case x.kind
@@ -498,8 +594,8 @@ proc parse(x: var XmlParser, errors: var seq[string]; depth: int): XmlNode =
     next(x)
   of xmlElementStart:
     result = newElement(toLowerAscii(x.elemName))
-    next(x)
-    childrenOf(x, result, errors, depth)
+    if not parsedRawText(x, result, errors):
+      childrenOf(x, result, errors, depth)
   of xmlElementEnd:
     adderr(errorMsg(x, "unexpected ending tag: " & x.elemName))
   of xmlElementOpen:
@@ -512,7 +608,7 @@ proc parse(x: var XmlParser, errors: var seq[string]; depth: int): XmlNode =
         result.attrs[x.rawData] = x.rawData2
         next(x)
       of xmlElementClose:
-        next(x)
+        if parsedRawText(x, result, errors): return
         break
       of xmlError:
         adderr(errorMsg(x))
